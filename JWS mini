@@ -1,0 +1,533 @@
+#include <SPI.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <HTTPUpdateServer.h>
+#include <Preferences.h>
+#include <time.h>
+#include <math.h>
+
+// ====== WIFI AWAL (bisa diubah lewat web nanti) ======
+const char* DEF_SSID = "Open2.4G";
+const char* DEF_PASS = "gak enek";
+
+// ====== LOGIN UPDATE OTA (ganti sesukamu) ======
+#define OTA_USER "admin"
+#define OTA_PASS "cjdwoke"
+
+// ====== PIN ======
+#define PIN_SCK  4
+#define PIN_MOSI 6
+#define PIN_CS   7
+#define PIN_DC   3
+#define PIN_RST  10
+#define PIN_BL   1
+#define BUZ_PIN  0      // buzzer aktif (+) ke GPIO0, (-) ke GND. Isi -1 jika tidak dipakai
+#define BL_ON    LOW    // ganti HIGH jika layar gelap
+#define BL_OFF   HIGH
+
+// ====== LAYAR (landscape) ======
+#define W 284
+#define H 76
+#define XOFF 18
+#define YOFF 82
+#define MADCTL_VAL 0x60 // jika tampilan terbalik 180°, ganti 0xA0
+
+#define C_BLACK  0x0000
+#define C_WHITE  0xFFFF
+#define C_YELLOW 0xFFE0
+#define C_GREEN  0x07E0
+#define C_CYAN   0x07FF
+#define C_GRAY   0x8410
+#define C_DGRAY  0x2104
+#define C_RED    0xF800
+
+// warna per waktu sholat: Subuh, Terbit, Dzuhur, Ashar, Maghrib, Isya
+const uint16_t pcol[6] = {0x551F, 0xFD45, 0xFFE0, 0xFBC0, 0xF9E7, 0xBB3F};
+// warna pelangi
+const uint16_t RB[7] = {0xF800, 0xFBC0, 0xFFE0, 0x07E0, 0x07FF, 0x421F, 0xF81F};
+
+// 5x7 font ASCII 32..90
+const uint8_t font5x7[] PROGMEM = {
+0x00,0x00,0x00,0x00,0x00, 0x00,0x00,0x5F,0x00,0x00, 0x00,0x07,0x00,0x07,0x00, 0x14,0x7F,0x14,0x7F,0x14,
+0x24,0x2A,0x7F,0x2A,0x12, 0x23,0x13,0x08,0x64,0x62, 0x36,0x49,0x56,0x20,0x50, 0x00,0x08,0x07,0x03,0x00,
+0x00,0x1C,0x22,0x41,0x00, 0x00,0x41,0x22,0x1C,0x00, 0x2A,0x1C,0x7F,0x1C,0x2A, 0x08,0x08,0x3E,0x08,0x08,
+0x00,0x80,0x70,0x30,0x00, 0x08,0x08,0x08,0x08,0x08, 0x00,0x00,0x60,0x60,0x00, 0x20,0x10,0x08,0x04,0x02,
+0x3E,0x51,0x49,0x45,0x3E, 0x00,0x42,0x7F,0x40,0x00, 0x72,0x49,0x49,0x49,0x46, 0x21,0x41,0x49,0x4D,0x33,
+0x18,0x14,0x12,0x7F,0x10, 0x27,0x45,0x45,0x45,0x39, 0x3C,0x4A,0x49,0x49,0x31, 0x41,0x21,0x11,0x09,0x07,
+0x36,0x49,0x49,0x49,0x36, 0x46,0x49,0x49,0x29,0x1E, 0x00,0x00,0x14,0x00,0x00, 0x00,0x40,0x34,0x00,0x00,
+0x00,0x08,0x14,0x22,0x41, 0x14,0x14,0x14,0x14,0x14, 0x00,0x41,0x22,0x14,0x08, 0x02,0x01,0x59,0x09,0x06,
+0x3E,0x41,0x5D,0x59,0x4E, 0x7C,0x12,0x11,0x12,0x7C, 0x7F,0x49,0x49,0x49,0x36, 0x3E,0x41,0x41,0x41,0x22,
+0x7F,0x41,0x41,0x41,0x3E, 0x7F,0x49,0x49,0x49,0x41, 0x7F,0x09,0x09,0x09,0x01, 0x3E,0x41,0x41,0x51,0x73,
+0x7F,0x08,0x08,0x08,0x7F, 0x00,0x41,0x7F,0x41,0x00, 0x20,0x40,0x41,0x3F,0x01, 0x7F,0x08,0x14,0x22,0x41,
+0x7F,0x40,0x40,0x40,0x40, 0x7F,0x02,0x1C,0x02,0x7F, 0x7F,0x04,0x08,0x10,0x7F, 0x3E,0x41,0x41,0x41,0x3E,
+0x7F,0x09,0x09,0x09,0x06, 0x3E,0x41,0x51,0x21,0x5E, 0x7F,0x09,0x19,0x29,0x46, 0x26,0x49,0x49,0x49,0x32,
+0x03,0x01,0x7F,0x01,0x03, 0x3F,0x40,0x40,0x40,0x3F, 0x1F,0x20,0x40,0x20,0x1F, 0x3F,0x40,0x38,0x40,0x3F,
+0x63,0x14,0x08,0x14,0x63, 0x03,0x04,0x78,0x04,0x03, 0x61,0x59,0x49,0x4D,0x43
+};
+
+// ====== DRIVER LAYAR ======
+uint8_t buf[1536];
+
+void cmd(uint8_t c) {
+  digitalWrite(PIN_DC, LOW); digitalWrite(PIN_CS, LOW);
+  SPI.transfer(c);
+  digitalWrite(PIN_CS, HIGH);
+}
+void data8(uint8_t d) {
+  digitalWrite(PIN_DC, HIGH); digitalWrite(PIN_CS, LOW);
+  SPI.transfer(d);
+  digitalWrite(PIN_CS, HIGH);
+}
+void data16(uint16_t d) { data8(d >> 8); data8(d & 0xFF); }
+
+void setWindow(int x0, int y0, int x1, int y1) {
+  cmd(0x2A); data16(x0 + XOFF); data16(x1 + XOFF);
+  cmd(0x2B); data16(y0 + YOFF); data16(y1 + YOFF);
+  cmd(0x2C);
+}
+void pushBytes(const uint8_t* p, size_t n) {
+  digitalWrite(PIN_DC, HIGH); digitalWrite(PIN_CS, LOW);
+  SPI.writeBytes((uint8_t*)p, n);
+  digitalWrite(PIN_CS, HIGH);
+}
+void fillRect(int x, int y, int w, int h, uint16_t color) {
+  if (w <= 0 || h <= 0) return;
+  setWindow(x, y, x + w - 1, y + h - 1);
+  for (int i = 0; i < 512; i += 2) { buf[i] = color >> 8; buf[i + 1] = color & 0xFF; }
+  long total = (long)w * h * 2;
+  while (total > 0) {
+    size_t n = total > 512 ? 512 : total;
+    pushBytes(buf, n);
+    total -= n;
+  }
+}
+void drawChar(int x, int y, char c, uint8_t s, uint16_t fg, uint16_t bg) {
+  if (c >= 'a' && c <= 'z') c -= 32;
+  if (c < 32 || c > 90) c = 32;
+  uint8_t g[5];
+  for (int i = 0; i < 5; i++) g[i] = pgm_read_byte(&font5x7[(c - 32) * 5 + i]);
+  setWindow(x, y, x + 6 * s - 1, y + 8 * s - 1);
+  size_t n = 0;
+  for (int row = 0; row < 8; row++)
+    for (int ry = 0; ry < s; ry++)
+      for (int col = 0; col < 6; col++) {
+        bool on = (col < 5) && (row < 7) && ((g[col] >> row) & 1);
+        uint16_t clr = on ? fg : bg;
+        for (int rx = 0; rx < s; rx++) { buf[n++] = clr >> 8; buf[n++] = clr & 0xFF; }
+      }
+  pushBytes(buf, n);
+}
+void drawText(int x, int y, const char* str, uint8_t s, uint16_t fg, uint16_t bg) {
+  while (*str) { drawChar(x, y, *str++, s, fg, bg); x += 6 * s; }
+}
+// teks dengan padding spasi supaya sisa tulisan lama terhapus
+void drawLine(int x, int y, const char* str, int width, uint8_t s, uint16_t fg, uint16_t bg) {
+  char line[40];
+  snprintf(line, sizeof(line), "%-*s", width, str);
+  drawText(x, y, line, s, fg, bg);
+}
+
+// ====== PENGATURAN ======
+struct Config {
+  float lat = -6.2088, lon = 106.8456, tz = 7.0;
+  float fajr = 20.0, isha = 18.0;
+  int ihtiyat = 2;
+  bool blOn = true;
+  int theme = 0;        // 0 per sholat, 1 siang-sore-malam, 2 klasik, 3 pelangi
+  bool cdown = true;    // hitung mundur
+  bool alertOn = true;  // efek masuk waktu sholat
+  int alertMin = 2;     // lama efek (menit)
+  bool buzzer = false;
+  String ssid, pass;
+} cfg;
+
+Preferences prefs;
+WebServer server(80);
+HTTPUpdateServer updater;
+int pt[6] = {-1, -1, -1, -1, -1, -1};
+const char* pnames[6] = {"SUBUH", "TERBIT", "DZUHUR", "ASHAR", "MAGHRIB", "ISYA"};
+bool dirty = true;
+bool recalc = true;
+bool apMode = false;
+unsigned long testUntil = 0, buzzOffAt = 0, alertStartMs = 0;
+
+void loadCfg() {
+  prefs.begin("jws", false);
+  cfg.lat = prefs.getFloat("lat", cfg.lat);
+  cfg.lon = prefs.getFloat("lon", cfg.lon);
+  cfg.tz = prefs.getFloat("tz", cfg.tz);
+  cfg.fajr = prefs.getFloat("fajr", cfg.fajr);
+  cfg.isha = prefs.getFloat("isha", cfg.isha);
+  cfg.ihtiyat = prefs.getInt("ih", cfg.ihtiyat);
+  cfg.blOn = prefs.getBool("bl", true);
+  cfg.theme = prefs.getInt("th", 0);
+  cfg.cdown = prefs.getBool("cd", true);
+  cfg.alertOn = prefs.getBool("al", true);
+  cfg.alertMin = prefs.getInt("am", 2);
+  cfg.buzzer = prefs.getBool("bz", false);
+  cfg.ssid = prefs.getString("ssid", DEF_SSID);
+  cfg.pass = prefs.getString("pass", DEF_PASS);
+}
+void saveCfg() {
+  prefs.putFloat("lat", cfg.lat); prefs.putFloat("lon", cfg.lon);
+  prefs.putFloat("tz", cfg.tz); prefs.putFloat("fajr", cfg.fajr);
+  prefs.putFloat("isha", cfg.isha); prefs.putInt("ih", cfg.ihtiyat);
+  prefs.putBool("bl", cfg.blOn);
+  prefs.putInt("th", cfg.theme); prefs.putBool("cd", cfg.cdown);
+  prefs.putBool("al", cfg.alertOn); prefs.putInt("am", cfg.alertMin);
+  prefs.putBool("bz", cfg.buzzer);
+  prefs.putString("ssid", cfg.ssid); prefs.putString("pass", cfg.pass);
+}
+void applyBL() { digitalWrite(PIN_BL, cfg.blOn ? BL_ON : BL_OFF); }
+void applyNTP() { configTime((long)(cfg.tz * 3600), 0, "pool.ntp.org", "id.pool.ntp.org", "time.google.com"); }
+
+// ====== HITUNG WAKTU SHOLAT ======
+double rad(double d) { return d * M_PI / 180.0; }
+double deg(double r) { return r * 180.0 / M_PI; }
+double fixAngle(double a) { a = fmod(a, 360.0); if (a < 0) a += 360.0; return a; }
+double fixHour(double h) { h = fmod(h, 24.0); if (h < 0) h += 24.0; return h; }
+
+double jdate(int Y, int M, int D) {
+  if (M <= 2) { Y--; M += 12; }
+  int A = Y / 100; int B = 2 - A + A / 4;
+  return floor(365.25 * (Y + 4716)) + floor(30.6001 * (M + 1)) + D + B - 1524.5;
+}
+double sunTime(double angle, double decl, double lat, double dhuhr, bool after) {
+  double v = (-sin(rad(angle)) - sin(rad(decl)) * sin(rad(lat))) / (cos(rad(decl)) * cos(rad(lat)));
+  if (v > 1) v = 1; if (v < -1) v = -1;
+  double t = deg(acos(v)) / 15.0;
+  return after ? dhuhr + t : dhuhr - t;
+}
+int toMin(double h, int adj) { return (int)floor(fixHour(h) * 60.0 + 0.5) + adj; }
+
+void calcPrayer(int Y, int M, int D) {
+  double d = jdate(Y, M, D) + 0.5 - 2451545.0;
+  double g = fixAngle(357.529 + 0.98560028 * d);
+  double q = fixAngle(280.459 + 0.98564736 * d);
+  double L = fixAngle(q + 1.915 * sin(rad(g)) + 0.020 * sin(rad(2 * g)));
+  double e = 23.439 - 0.00000036 * d;
+  double RA = fixHour(deg(atan2(cos(rad(e)) * sin(rad(L)), cos(rad(L)))) / 15.0);
+  double eqt = q / 15.0 - RA;
+  if (eqt > 12) eqt -= 24; if (eqt < -12) eqt += 24;
+  double decl = deg(asin(sin(rad(e)) * sin(rad(L))));
+  double dhuhr = 12.0 + cfg.tz - cfg.lon / 15.0 - eqt;
+  double asrAngle = -deg(atan(1.0 / (1.0 + tan(rad(fabs(cfg.lat - decl))))));
+  int ih = cfg.ihtiyat;
+  pt[0] = toMin(sunTime(cfg.fajr, decl, cfg.lat, dhuhr, false), ih);
+  pt[1] = toMin(sunTime(0.833, decl, cfg.lat, dhuhr, false), -ih);
+  pt[2] = toMin(dhuhr, ih);
+  pt[3] = toMin(sunTime(asrAngle, decl, cfg.lat, dhuhr, true), ih);
+  pt[4] = toMin(sunTime(0.833, decl, cfg.lat, dhuhr, true), ih);
+  pt[5] = toMin(sunTime(cfg.isha, decl, cfg.lat, dhuhr, true), ih);
+}
+
+// cari periode sekarang: cur = waktu yang sedang berlangsung, nxt = berikutnya
+void findPeriod(int nowMin, int &cur, int &nxt, int &startM, int &endM) {
+  cur = -1;
+  for (int i = 0; i < 6; i++) if (pt[i] <= nowMin) cur = i;
+  if (cur < 0) { cur = 5; startM = pt[5] - 1440; endM = pt[0]; }
+  else if (cur == 5) { startM = pt[5]; endM = pt[0] + 1440; }
+  else { startM = pt[cur]; endM = pt[cur + 1]; }
+  nxt = (cur + 1) % 6;
+}
+
+// ====== TAMPILAN ======
+const char* hari[] = {"MIN", "SEN", "SEL", "RAB", "KAM", "JUM", "SAB"};
+String ipStr = "";
+
+uint16_t clockColor(int i, int cur, struct tm& t) {
+  switch (cfg.theme) {
+    case 0: return pcol[cur];
+    case 1:
+      if (t.tm_hour >= 4 && t.tm_hour < 10) return C_YELLOW;   // pagi
+      if (t.tm_hour >= 10 && t.tm_hour < 15) return C_CYAN;    // siang
+      if (t.tm_hour >= 15 && t.tm_hour < 18) return 0xFBC0;    // sore
+      return 0xBB3F;                                           // malam
+    case 3: return RB[(i + t.tm_min) % 7];
+    default: return C_CYAN;
+  }
+}
+
+void drawSchedule(int nxt) {
+  for (int i = 0; i < 6; i++) {
+    char line[20];
+    int m = pt[i] % 1440; if (m < 0) m += 1440;
+    snprintf(line, sizeof(line), "%-7s%02d:%02d", pnames[i], m / 60, m % 60);
+    bool hl = (i == nxt);
+    uint16_t base = (cfg.theme == 0) ? pcol[i] : (cfg.theme == 3) ? RB[i % 7] : C_WHITE;
+    uint16_t fg = base, bg = C_BLACK;
+    if (hl) {
+      if (cfg.theme == 0 || cfg.theme == 3) { fg = C_BLACK; bg = base; }
+      else fg = C_YELLOW;
+    }
+    fillRect(158, 1 + i * 12, 124, 10, bg);
+    drawText(160, 2 + i * 12, line, 1, fg, bg);
+  }
+}
+
+void drawMain(struct tm& t) {
+  int nowMin = t.tm_hour * 60 + t.tm_min;
+  int cur, nxt, sM, eM;
+  findPeriod(nowMin, cur, nxt, sM, eM);
+
+  char s[24];
+  snprintf(s, sizeof(s), "%02d:%02d", t.tm_hour, t.tm_min);
+  for (int i = 0; i < 5; i++) drawChar(i * 24, 2, s[i], 4, clockColor(i, cur, t), C_BLACK);
+
+  snprintf(s, sizeof(s), "%s %02d/%02d/%02d", hari[t.tm_wday], t.tm_mday, t.tm_mon + 1, t.tm_year % 100);
+  drawText(0, 38, s, 2, C_WHITE, C_BLACK);
+
+  // garis pemisah
+  if (cfg.theme == 0) fillRect(152, 2, 1, 72, pcol[cur]);
+  else if (cfg.theme == 3) { for (int i = 0; i < 6; i++) fillRect(152, 2 + i * 12, 1, 12, RB[i]); }
+  else fillRect(152, 2, 1, 72, C_GRAY);
+
+  drawSchedule(nxt);
+}
+
+// bagian yang berubah tiap detik: detik, hitung mundur/IP, progress bar
+void drawSecond(struct tm& t) {
+  int nowMin = t.tm_hour * 60 + t.tm_min;
+  int cur, nxt, sM, eM;
+  findPeriod(nowMin, cur, nxt, sM, eM);
+
+  char s[4]; snprintf(s, sizeof(s), "%02d", t.tm_sec);
+  uint16_t sc = (cfg.theme == 3) ? RB[t.tm_sec % 7] : (cfg.theme == 0 ? C_WHITE : C_GREEN);
+  drawText(122, 16, s, 2, sc, C_BLACK);
+
+  long nowS = nowMin * 60L + t.tm_sec;
+  long rem = eM * 60L - nowS; if (rem < 0) rem = 0;
+  if (cfg.cdown && (t.tm_sec % 10) >= 3) {
+    char line[32];
+    snprintf(line, sizeof(line), "%s -%02ld:%02ld:%02ld", pnames[nxt], rem / 3600, (rem / 60) % 60, rem % 60);
+    uint16_t cc = (cfg.theme == 0) ? pcol[nxt] : (cfg.theme == 3) ? RB[t.tm_sec % 7] : C_YELLOW;
+    drawLine(0, 57, line, 24, 1, cc, C_BLACK);
+  } else {
+    drawLine(0, 57, ipStr.c_str(), 24, 1, C_GRAY, C_BLACK);
+  }
+
+  // progress bar
+  long span = (eM - sM) * 60L, el = nowS - sM * 60L;
+  if (span > 0) {
+    if (el < 0) el = 0; if (el > span) el = span;
+    int w = (int)((el * 148L) / span);
+    uint16_t bc = (cfg.theme == 0) ? pcol[cur] : (cfg.theme == 3) ? RB[(nowMin / 5) % 7] : C_GREEN;
+    fillRect(0, 68, w, 4, bc);
+    fillRect(w, 68, 148 - w, 4, C_DGRAY);
+  }
+}
+
+// layar efek masuk waktu sholat
+void drawAlert(int idx, int sec) {
+  bool on = (sec % 2 == 0);
+  uint16_t bg = on ? pcol[idx] : C_BLACK;
+  uint16_t fg = on ? C_BLACK : pcol[idx];
+  fillRect(0, 0, W, H, bg);
+  drawText(112, 5, "WAKTU", 2, fg, bg);
+  int len = strlen(pnames[idx]);
+  drawText((W - len * 24) / 2, 24, pnames[idx], 4, fg, bg);
+  drawText(76, 59, "MARI SHOLAT", 2, fg, bg);
+}
+
+// ====== WEB ======
+String hm(int m) { m %= 1440; if (m < 0) m += 1440; char b[8]; snprintf(b, sizeof(b), "%02d:%02d", m / 60, m % 60); return String(b); }
+String opt(int v, const char* label, int cur) {
+  return "<option value=" + String(v) + (v == cur ? " selected" : "") + ">" + label + "</option>";
+}
+
+void handleRoot() {
+  struct tm t; bool ok = getLocalTime(&t, 0) && t.tm_year >= 120;
+  String s = "<!doctype html><html><head><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'><title>JWS</title>"
+             "<style>body{font-family:sans-serif;max-width:430px;margin:auto;padding:12px;background:#111;color:#eee}"
+             "input,select{width:100%;padding:8px;margin:3px 0 10px;box-sizing:border-box}"
+             "button,a.b{display:block;text-align:center;text-decoration:none;padding:12px;width:100%;box-sizing:border-box;background:#0a7;border:0;color:#fff;font-size:16px;margin-top:8px}"
+             "a.b{background:#a50}td{padding:3px 10px}h3{color:#0cf}</style></head><body><h2>Mini JWS</h2>";
+  if (ok) {
+    char b[40]; snprintf(b, sizeof(b), "%02d:%02d:%02d", t.tm_hour, t.tm_min, t.tm_sec);
+    s += "<p>Waktu: <b>" + String(b) + "</b></p>";
+  } else s += "<p>Waktu belum sinkron NTP</p>";
+  s += "<table>";
+  for (int i = 0; i < 6; i++) s += "<tr><td>" + String(pnames[i]) + "</td><td>" + (pt[i] < 0 ? String("--:--") : hm(pt[i])) + "</td></tr>";
+  s += "</table><h3>Tampilan</h3><form action=/save>";
+  s += "Tema warna<select name=th>" + opt(0, "Warna per waktu sholat", cfg.theme) + opt(1, "Siang - sore - malam", cfg.theme) +
+       opt(2, "Klasik (cyan)", cfg.theme) + opt(3, "Pelangi", cfg.theme) + "</select>";
+  s += "Hitung mundur<select name=cd>" + opt(1, "Nyala", cfg.cdown) + opt(0, "Mati", cfg.cdown) + "</select>";
+  s += "Efek masuk waktu sholat<select name=al>" + opt(1, "Nyala", cfg.alertOn) + opt(0, "Mati", cfg.alertOn) + "</select>";
+  s += "Lama efek (menit, 1-10)<input name=am type=number min=1 max=10 value='" + String(cfg.alertMin) + "'>";
+  s += "Buzzer (GPIO0)<select name=bz>" + opt(0, "Mati", cfg.buzzer) + opt(1, "Nyala", cfg.buzzer) + "</select>";
+  s += "Backlight<select name=bl>" + opt(1, "Nyala", cfg.blOn) + opt(0, "Mati", cfg.blOn) + "</select>";
+  s += "<h3>Lokasi dan hitungan</h3>";
+  s += "Latitude<input name=lat value='" + String(cfg.lat, 4) + "'>";
+  s += "Longitude<input name=lon value='" + String(cfg.lon, 4) + "'>";
+  s += "Zona waktu (jam, WIB=7, WITA=8, WIT=9)<input name=tz value='" + String(cfg.tz, 1) + "'>";
+  s += "Sudut Subuh<input name=fajr value='" + String(cfg.fajr, 1) + "'>";
+  s += "Sudut Isya<input name=isha value='" + String(cfg.isha, 1) + "'>";
+  s += "Ihtiyat (menit)<input name=ih value='" + String(cfg.ihtiyat) + "'>";
+  s += "<h3>WiFi (restart otomatis jika diubah)</h3>SSID<input name=ssid value='" + cfg.ssid + "'>";
+  s += "Password (kosong = tidak diubah, isi - = hapus password)<input name=pass type=password>";
+  s += "<button>Simpan</button></form><a class=b href=/test>Tes efek adzan (8 detik)</a><a class=b href=/update>Update firmware (OTA)</a></body></html>";
+  server.send(200, "text/html", s);
+}
+
+void handleSave() {
+  if (server.hasArg("lat")) cfg.lat = server.arg("lat").toFloat();
+  if (server.hasArg("lon")) cfg.lon = server.arg("lon").toFloat();
+  if (server.hasArg("tz")) cfg.tz = server.arg("tz").toFloat();
+  if (server.hasArg("fajr")) cfg.fajr = server.arg("fajr").toFloat();
+  if (server.hasArg("isha")) cfg.isha = server.arg("isha").toFloat();
+  if (server.hasArg("ih")) cfg.ihtiyat = server.arg("ih").toInt();
+  if (server.hasArg("bl")) cfg.blOn = server.arg("bl") == "1";
+  if (server.hasArg("th")) cfg.theme = constrain(server.arg("th").toInt(), 0, 3);
+  if (server.hasArg("cd")) cfg.cdown = server.arg("cd") == "1";
+  if (server.hasArg("al")) cfg.alertOn = server.arg("al") == "1";
+  if (server.hasArg("am")) cfg.alertMin = constrain(server.arg("am").toInt(), 1, 10);
+  if (server.hasArg("bz")) cfg.buzzer = server.arg("bz") == "1";
+  bool wifiChg = false;
+  String ns = server.arg("ssid"), np = server.arg("pass");
+  if (ns.length() && ns != cfg.ssid) { cfg.ssid = ns; wifiChg = true; }
+  if (np == "-") { cfg.pass = ""; wifiChg = true; }      // "-" = hapus password
+  else if (np.length()) { cfg.pass = np; wifiChg = true; }
+  saveCfg(); applyBL(); applyNTP(); dirty = true; recalc = true;
+  server.sendHeader("Location", "/");
+  server.send(303);
+  if (wifiChg) { delay(500); ESP.restart(); }
+}
+
+// ====== SETUP ======
+void tftInit() {
+  pinMode(PIN_CS, OUTPUT); pinMode(PIN_DC, OUTPUT);
+  pinMode(PIN_RST, OUTPUT); pinMode(PIN_BL, OUTPUT);
+  digitalWrite(PIN_CS, HIGH);
+  SPI.begin(PIN_SCK, -1, PIN_MOSI, PIN_CS);
+  SPI.beginTransaction(SPISettings(20000000, MSBFIRST, SPI_MODE0));
+  digitalWrite(PIN_RST, HIGH); delay(50);
+  digitalWrite(PIN_RST, LOW);  delay(50);
+  digitalWrite(PIN_RST, HIGH); delay(150);
+  cmd(0x01); delay(150);
+  cmd(0x11); delay(120);
+  cmd(0x3A); data8(0x55);
+  cmd(0x36); data8(MADCTL_VAL);
+  cmd(0x21);
+  cmd(0x13);
+  cmd(0x29); delay(50);
+  fillRect(0, 0, W, H, C_BLACK);
+}
+
+void setup() {
+  loadCfg();
+  tftInit();
+  applyBL();
+  if (BUZ_PIN >= 0) { pinMode(BUZ_PIN, OUTPUT); digitalWrite(BUZ_PIN, LOW); }
+
+  drawText(4, 4, "MENYAMBUNG WIFI...", 2, C_WHITE, C_BLACK);
+  drawText(4, 28, cfg.ssid.c_str(), 1, C_GRAY, C_BLACK);
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setTxPower(WIFI_POWER_8_5dBm);
+  WiFi.begin(cfg.ssid.c_str(), cfg.pass.length() ? cfg.pass.c_str() : NULL);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(250);
+
+  fillRect(0, 0, W, H, C_BLACK);
+  if (WiFi.status() == WL_CONNECTED) {
+    ipStr = WiFi.localIP().toString();
+    applyNTP();
+  } else {
+    int code = WiFi.status();
+    apMode = true;
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP("JWS-Setup");
+    ipStr = WiFi.softAPIP().toString();
+    drawText(4, 4, "WIFI GAGAL", 2, C_RED, C_BLACK);
+    drawText(4, 24, "SAMBUNG KE WIFI: JWS-SETUP", 1, C_WHITE, C_BLACK);
+    drawText(4, 36, "BUKA:", 1, C_WHITE, C_BLACK);
+    drawText(40, 36, ipStr.c_str(), 1, C_YELLOW, C_BLACK);
+    char st[24]; snprintf(st, sizeof(st), "KODE: %d", code);
+    drawText(4, 60, st, 1, C_GRAY, C_BLACK);
+  }
+  server.on("/", handleRoot);
+  server.on("/save", handleSave);
+  server.on("/test", []() {
+    testUntil = millis() + 8000;
+    server.sendHeader("Location", "/");
+    server.send(303);
+  });
+  updater.setup(&server, "/update", OTA_USER, OTA_PASS);   // halaman OTA
+  server.begin();
+}
+
+// ====== LOOP ======
+void loop() {
+  server.handleClient();
+
+  // matikan bunyi buzzer setelah beep pendek
+  if (buzzOffAt && millis() > buzzOffAt) {
+    if (BUZ_PIN >= 0) digitalWrite(BUZ_PIN, LOW);
+    buzzOffAt = 0;
+  }
+
+  static unsigned long last = 0;
+  if (millis() - last < 200) return;
+  last = millis();
+
+  struct tm t;
+  if (!getLocalTime(&t, 0) || t.tm_year < 120) {
+    if (!apMode) {
+      static bool shown = false;
+      if (!shown) { drawText(4, 4, "SINKRON NTP...", 2, C_WHITE, C_BLACK); drawText(4, 24, ipStr.c_str(), 1, C_GRAY, C_BLACK); shown = true; }
+    }
+    return;
+  }
+
+  static int lastMin = -1, lastSec = -1, lastDay = -1, lastAlert = -2;
+  static bool first = true;
+  if (first) { fillRect(0, 0, W, H, C_BLACK); first = false; dirty = true; }
+
+  if (recalc || t.tm_mday != lastDay) {
+    calcPrayer(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday);
+    lastDay = t.tm_mday;
+    recalc = false;
+  }
+
+  // cek apakah sedang masuk waktu sholat (Terbit tidak dihitung)
+  int nowMin = t.tm_hour * 60 + t.tm_min;
+  int alert = -1;
+  if (cfg.alertOn) {
+    for (int i = 0; i < 6; i++) {
+      if (i == 1) continue;
+      if (nowMin >= pt[i] && nowMin < pt[i] + cfg.alertMin) alert = i;
+    }
+  }
+  if (millis() < testUntil) alert = 3;   // tes efek
+
+  if (alert != lastAlert) {
+    fillRect(0, 0, W, H, C_BLACK);
+    dirty = true;
+    lastSec = -1;
+    lastAlert = alert;
+    if (alert >= 0) alertStartMs = millis();
+  }
+
+  if (alert >= 0) {
+    if (t.tm_sec != lastSec) {
+      drawAlert(alert, t.tm_sec);
+      if (cfg.buzzer && BUZ_PIN >= 0 && millis() - alertStartMs < 15000) {
+        digitalWrite(BUZ_PIN, HIGH);
+        buzzOffAt = millis() + 400;
+      }
+      lastSec = t.tm_sec;
+    }
+    return;
+  }
+
+  if (dirty || t.tm_min != lastMin) {
+    drawMain(t);
+    lastMin = t.tm_min;
+    lastSec = -1;
+    dirty = false;
+  }
+  if (t.tm_sec != lastSec) {
+    drawSecond(t);
+    lastSec = t.tm_sec;
+  }
+}
